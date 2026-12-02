@@ -1,0 +1,108 @@
+name: Test buildkit-cache-mounts (auto save)
+
+on:
+  pull_request:
+    paths:
+      - "actions/buildkit-cache-mounts/**"
+      - "scripts/buildkit-cache-mounts.sh"
+      - ".github/workflows/test-buildkit-cache-mounts-auto-save.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "actions/buildkit-cache-mounts/**"
+      - "scripts/buildkit-cache-mounts.sh"
+      - ".github/workflows/test-buildkit-cache-mounts-auto-save.yml"
+
+permissions:
+  contents: read
+
+env:
+  BUILDX_BUILDER: default
+  # Unique per run, so the save job never hits an entry from an earlier run.
+  KEY_PREFIX: test-buildkit-cache-mounts-auto-save-${{ github.run_id }}-${{ github.run_attempt }}
+  MOUNTS: |
+    test-auto-a
+    test-auto-b
+
+jobs:
+  # Fill the mounts with no explicit save step; the action must save them at
+  # job end.
+  save:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Cache mounts (save at job end)
+        id: cache
+        uses: ./actions/buildkit-cache-mounts
+        with:
+          key-prefix: ${{ env.KEY_PREFIX }}
+          mounts: ${{ env.MOUNTS }}
+          save: "true"
+
+      - name: Check nothing was restored
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+          KEY: ${{ steps.cache.outputs.key }}
+          WANT_KEY: ${{ env.KEY_PREFIX }}-${{ github.sha }}
+        run: |
+          if [[ "$CACHE_HIT" == "true" ]]; then
+            echo "::error::unexpected cache-hit=$CACHE_HIT"
+            exit 1
+          fi
+          if [[ "$KEY" != "$WANT_KEY" ]]; then
+            echo "::error::key=$KEY, want $WANT_KEY"
+            exit 1
+          fi
+
+      - name: Fill cache mounts
+        run: |
+          docker build --progress=plain -f - . <<'EOF'
+          FROM busybox:1.37
+          RUN --mount=type=cache,target=/a,id=test-auto-a \
+              --mount=type=cache,target=/b,id=test-auto-b \
+              echo hello-a > /a/file && \
+              mkdir -p /b/ro && echo hello-b > /b/ro/file && \
+              chmod 0444 /b/ro/file && chmod 0555 /b/ro
+          EOF
+
+  # A fresh runner restores what the save job stored at job end. save is
+  # "false", so this job must not register a save of its own.
+  restore:
+    needs: save
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Cache mounts (restore only)
+        id: cache
+        uses: ./actions/buildkit-cache-mounts
+        with:
+          key-prefix: ${{ env.KEY_PREFIX }}
+          mounts: ${{ env.MOUNTS }}
+          save: "false"
+
+      - name: Check cache mount contents
+        env:
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          [[ "$CACHE_HIT" == "true" ]] || { echo "::error::cache-hit=$CACHE_HIT, want true"; exit 1; }
+          docker build --progress=plain --build-arg NOW="$(date +%s%N)" -f - . <<'EOF'
+          FROM busybox:1.37
+          ARG NOW
+          RUN --mount=type=cache,target=/a,id=test-auto-a \
+              --mount=type=cache,target=/b,id=test-auto-b \
+              set -e; \
+              test "$(cat /a/file)" = hello-a; \
+              test "$(cat /b/ro/file)" = hello-b; \
+              test "$(stat -c %a /b/ro)" = 555; \
+              test "$(stat -c %a /b/ro/file)" = 444; \
+              echo "cache mounts restored"
+          EOF

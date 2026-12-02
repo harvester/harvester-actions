@@ -1,0 +1,110 @@
+# Restore BuildKit cache mounts (RUN --mount=type=cache,id=...) from the
+# GitHub Actions cache. Fresh CI runners start with empty cache mounts, so
+# go mod/go build/golangci-lint caches inside `docker build` are lost on
+# every run. This action restores a saved copy and copies it into the named
+# cache mounts, so the next `docker build` that mounts the same ids sees it.
+#
+# Pair it with save-buildkit-cache-mounts, using the same `mounts`, `path`,
+# and `key-prefix`. Cache mounts are matched by id only, so the Dockerfile in the
+# calling repository does not need any extra stages.
+#
+# Cache keys: callers only choose `key-prefix`. The action restores the
+# exact key <key-prefix>-<github.sha> if it exists (a re-run of the same
+# commit), else the newest entry starting with <key-prefix>-. The save
+# action saves under <key-prefix>-<github.sha>, so every commit adds a new
+# entry and the next run picks it up. Put everything that should start a
+# fresh cache (OS, arch, Go version, dependency hashes) in the prefix.
+#
+# The builder used here must be the one that runs the real build. With the
+# default `docker build` this is the "default" (docker driver) builder; set
+# `builder` or BUILDX_BUILDER when the build uses another one.
+#
+# Reference usage:
+#    env:
+#      BUILDX_BUILDER: default
+#    steps:
+#      - uses: harvester/harvester-actions/actions/restore-buildkit-cache-mounts@<sha> # main
+#        id: cache
+#        with:
+#          key-prefix: myrepo-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum') }}
+#          mounts: |
+#            myrepo-go-mod
+#            myrepo-go-build
+#      - run: make ci
+#      - uses: harvester/harvester-actions/actions/save-buildkit-cache-mounts@<sha> # main
+#        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+#        with:
+#          key-prefix: myrepo-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum') }}
+#          mounts: |
+#            myrepo-go-mod
+#            myrepo-go-build
+
+name: 'Restore BuildKit Cache Mounts'
+description: 'Restore BuildKit cache mount contents from the GitHub Actions cache and inject them into the builder'
+
+inputs:
+  mounts:
+    description: 'Newline-separated list of cache mount ids, as used in RUN --mount=type=cache,id=<id> (letters, digits, ".", "_", "-")'
+    required: true
+  key-prefix:
+    description: 'Cache key prefix; restores <key-prefix>-<github.sha>, else the newest entry starting with <key-prefix>-'
+    required: true
+  path:
+    description: 'Directory on the runner that holds one <id>.tar per mount id; must match save-buildkit-cache-mounts'
+    required: false
+    default: ${{ runner.temp }}/buildkit-cache-mounts
+  builder:
+    description: 'Buildx builder to inject into; empty uses BUILDX_BUILDER or the current builder'
+    required: false
+    default: ''
+  helper-image:
+    description: 'Image with a POSIX shell and tar, used to copy files into the cache mounts'
+    required: false
+    default: 'registry.suse.com/bci/bci-busybox:latest'
+
+outputs:
+  key:
+    value: ${{ steps.keys.outputs.key }}
+    description: 'The exact cache key, <key-prefix>-<github.sha>'
+  cache-hit:
+    value: ${{ steps.restore.outputs.cache-hit }}
+    description: 'Whether `key` matched exactly ("true"/"false")'
+  cache-matched-key:
+    value: ${{ steps.restore.outputs.cache-matched-key }}
+    description: 'The key of the restored cache, empty when nothing was restored'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Compute cache keys
+      id: keys
+      shell: bash
+      env:
+        KEY_PREFIX: ${{ inputs.key-prefix }}
+        SHA: ${{ github.sha }}
+      run: bash "$GITHUB_ACTION_PATH/../../scripts/buildkit-cache-mounts.sh" keys
+
+    - name: Prepare cache directories
+      shell: bash
+      env:
+        MOUNTS: ${{ inputs.mounts }}
+        CACHE_PATH: ${{ inputs.path }}
+      run: bash "$GITHUB_ACTION_PATH/../../scripts/buildkit-cache-mounts.sh" prepare
+
+    - name: Restore cache
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ steps.keys.outputs.key }}
+        restore-keys: ${{ steps.keys.outputs.restore-key }}
+
+    - name: Inject cache into BuildKit cache mounts
+      if: steps.restore.outputs.cache-matched-key != ''
+      shell: bash
+      env:
+        MOUNTS: ${{ inputs.mounts }}
+        CACHE_PATH: ${{ inputs.path }}
+        BUILDER: ${{ inputs.builder }}
+        HELPER_IMAGE: ${{ inputs.helper-image }}
+      run: bash "$GITHUB_ACTION_PATH/../../scripts/buildkit-cache-mounts.sh" inject

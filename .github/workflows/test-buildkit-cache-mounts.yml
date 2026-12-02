@@ -1,0 +1,113 @@
+name: Test buildkit-cache-mounts
+
+on:
+  pull_request:
+    paths:
+      - "actions/restore-buildkit-cache-mounts/**"
+      - "actions/save-buildkit-cache-mounts/**"
+      - "scripts/buildkit-cache-mounts.sh"
+      - ".github/workflows/test-buildkit-cache-mounts.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "actions/restore-buildkit-cache-mounts/**"
+      - "actions/save-buildkit-cache-mounts/**"
+      - "scripts/buildkit-cache-mounts.sh"
+      - ".github/workflows/test-buildkit-cache-mounts.yml"
+
+permissions:
+  contents: read
+
+env:
+  BUILDX_BUILDER: default
+  # Unique per run, so the save job never hits an entry from an earlier run.
+  KEY_PREFIX: test-buildkit-cache-mounts-${{ github.run_id }}-${{ github.run_attempt }}
+  MOUNTS: |
+    test-cache-a
+    test-cache-b
+
+jobs:
+  save:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Restore (nothing to restore yet)
+        id: restore
+        uses: ./actions/restore-buildkit-cache-mounts
+        with:
+          key-prefix: ${{ env.KEY_PREFIX }}
+          mounts: ${{ env.MOUNTS }}
+
+      - name: Fill cache mounts
+        run: |
+          docker build --progress=plain -f - . <<'EOF'
+          FROM busybox:1.37
+          RUN --mount=type=cache,target=/a,id=test-cache-a \
+              --mount=type=cache,target=/b,id=test-cache-b \
+              echo hello-a > /a/file && \
+              mkdir -p /b/ro && echo hello-b > /b/ro/file && \
+              chmod 0444 /b/ro/file && chmod 0555 /b/ro
+          EOF
+
+      - name: Save
+        id: save
+        uses: ./actions/save-buildkit-cache-mounts
+        with:
+          key-prefix: ${{ env.KEY_PREFIX }}
+          mounts: ${{ env.MOUNTS }}
+
+      - name: Check outputs
+        env:
+          CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+          MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+          RESTORE_KEY: ${{ steps.restore.outputs.key }}
+          SAVE_KEY: ${{ steps.save.outputs.key }}
+          WANT_KEY: ${{ env.KEY_PREFIX }}-${{ github.sha }}
+        run: |
+          if [[ "$CACHE_HIT" == "true" || -n "$MATCHED_KEY" ]]; then
+            echo "::error::unexpected restore: cache-hit=$CACHE_HIT matched-key=$MATCHED_KEY"
+            exit 1
+          fi
+          if [[ "$RESTORE_KEY" != "$WANT_KEY" || "$SAVE_KEY" != "$WANT_KEY" ]]; then
+            echo "::error::keys restore=$RESTORE_KEY save=$SAVE_KEY, want $WANT_KEY"
+            exit 1
+          fi
+
+  restore:
+    needs: save
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Restore
+        id: restore
+        uses: ./actions/restore-buildkit-cache-mounts
+        with:
+          key-prefix: ${{ env.KEY_PREFIX }}
+          mounts: ${{ env.MOUNTS }}
+
+      - name: Check cache mount contents
+        env:
+          CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        run: |
+          [[ "$CACHE_HIT" == "true" ]] || { echo "::error::cache-hit=$CACHE_HIT, want true"; exit 1; }
+          docker build --progress=plain --build-arg NOW="$(date +%s%N)" -f - . <<'EOF'
+          FROM busybox:1.37
+          ARG NOW
+          RUN --mount=type=cache,target=/a,id=test-cache-a \
+              --mount=type=cache,target=/b,id=test-cache-b \
+              set -e; \
+              test "$(cat /a/file)" = hello-a; \
+              test "$(cat /b/ro/file)" = hello-b; \
+              test "$(stat -c %a /b/ro)" = 555; \
+              test "$(stat -c %a /b/ro/file)" = 444; \
+              echo "cache mounts restored"
+          EOF

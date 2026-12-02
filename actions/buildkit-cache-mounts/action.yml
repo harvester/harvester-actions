@@ -1,0 +1,137 @@
+# Restore BuildKit cache mounts (RUN --mount=type=cache,id=...) from the
+# GitHub Actions cache now, and save them automatically at job end.
+#
+# This is restore-buildkit-cache-mounts plus save-buildkit-cache-mounts in
+# one step. Use the two separate actions instead when the save needs to run
+# at a specific point in the job.
+#
+# How the automatic save works: composite actions cannot have a post step,
+# so this action calls actions/cache (whose post step saves `path`) and then
+# a small internal Node action (post-hook) whose post step extracts the
+# cache mounts into `path`. Post steps run in reverse order, so at job end
+# the mounts are extracted first and actions/cache saves them after. Both
+# post steps run only when the job succeeded. actions/cache does not save
+# on an exact key hit, and the extraction is skipped then too.
+#
+# Cache keys: callers only choose `key-prefix`. The action restores the
+# exact key <key-prefix>-<github.sha> if it exists (a re-run of the same
+# commit), else the newest entry starting with <key-prefix>-, and saves
+# under <key-prefix>-<github.sha>. Put everything that should start a fresh
+# cache (OS, arch, Go version, dependency hashes) in the prefix. In a
+# matrix, include the matrix values so jobs do not save the same key.
+#
+# Requirements:
+#   - Run this step before the build that uses the cache mounts.
+#   - Do not prune the builder later in the job; the extraction at job end
+#     reads the cache mounts as they are then.
+#   - The build must use the same builder (`builder` or BUILDX_BUILDER).
+#   - When using this action more than once in a job, give each its own
+#     `path`.
+#
+# Reference usage:
+#    env:
+#      BUILDX_BUILDER: default
+#    steps:
+#      - uses: harvester/harvester-actions/actions/buildkit-cache-mounts@<sha> # main
+#        with:
+#          key-prefix: myrepo-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum') }}
+#          mounts: |
+#            myrepo-go-mod
+#            myrepo-go-build
+#      - run: make ci
+#      # no save step: the cache is saved at job end on branch pushes
+
+name: 'BuildKit Cache Mounts'
+description: 'Restore BuildKit cache mounts from the GitHub Actions cache, and save them automatically at job end'
+
+inputs:
+  mounts:
+    description: 'Newline-separated list of cache mount ids, as used in RUN --mount=type=cache,id=<id> (letters, digits, ".", "_", "-")'
+    required: true
+  key-prefix:
+    description: 'Cache key prefix; restores <key-prefix>-<github.sha>, else the newest entry starting with <key-prefix>-, and saves under <key-prefix>-<github.sha>'
+    required: true
+  save:
+    description: 'Whether to save the cache at job end ("true"/"false"); defaults to pushes to a branch, so pull requests and tags only restore'
+    required: false
+    default: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+  path:
+    description: 'Directory on the runner that holds one <id>.tar per mount id'
+    required: false
+    default: ${{ runner.temp }}/buildkit-cache-mounts
+  builder:
+    description: 'Buildx builder that runs the build; empty uses BUILDX_BUILDER or the current builder'
+    required: false
+    default: ''
+  helper-image:
+    description: 'Image with a POSIX shell and tar, used to copy files into and out of the cache mounts'
+    required: false
+    default: 'registry.suse.com/bci/bci-busybox:latest'
+
+outputs:
+  key:
+    value: ${{ steps.keys.outputs.key }}
+    description: 'The exact cache key, <key-prefix>-<github.sha>'
+  cache-hit:
+    value: ${{ steps.cache-save.outputs.cache-hit || steps.cache-restore.outputs.cache-hit }}
+    description: 'Whether `key` matched exactly ("true"/"false")'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Compute cache keys
+      id: keys
+      shell: bash
+      env:
+        KEY_PREFIX: ${{ inputs.key-prefix }}
+        SHA: ${{ github.sha }}
+      run: bash "$GITHUB_ACTION_PATH/../../scripts/buildkit-cache-mounts.sh" keys
+
+    - name: Prepare cache directories
+      shell: bash
+      env:
+        MOUNTS: ${{ inputs.mounts }}
+        CACHE_PATH: ${{ inputs.path }}
+      run: bash "$GITHUB_ACTION_PATH/../../scripts/buildkit-cache-mounts.sh" prepare
+
+    # Full actions/cache: restores now and saves `path` in its post step.
+    - name: Restore cache (save at job end)
+      id: cache-save
+      if: inputs.save == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ steps.keys.outputs.key }}
+        restore-keys: ${{ steps.keys.outputs.restore-key }}
+
+    - name: Restore cache (restore only)
+      id: cache-restore
+      if: inputs.save != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ steps.keys.outputs.key }}
+        restore-keys: ${{ steps.keys.outputs.restore-key }}
+
+    # The full actions/cache has no matched-key output; inject skips itself
+    # when no <id>.tar was restored.
+    - name: Inject cache into BuildKit cache mounts
+      shell: bash
+      env:
+        MOUNTS: ${{ inputs.mounts }}
+        CACHE_PATH: ${{ inputs.path }}
+        BUILDER: ${{ inputs.builder }}
+        HELPER_IMAGE: ${{ inputs.helper-image }}
+      run: bash "$GITHUB_ACTION_PATH/../../scripts/buildkit-cache-mounts.sh" inject
+
+    # Must come after actions/cache: post steps run in reverse order, so this
+    # extraction runs before actions/cache saves `path`.
+    - name: Register cache mount extraction at job end
+      if: inputs.save == 'true'
+      uses: $/actions/buildkit-cache-mounts/post-hook
+      with:
+        mounts: ${{ inputs.mounts }}
+        path: ${{ inputs.path }}
+        builder: ${{ inputs.builder }}
+        helper-image: ${{ inputs.helper-image }}
+        skip: ${{ steps.cache-save.outputs.cache-hit }}

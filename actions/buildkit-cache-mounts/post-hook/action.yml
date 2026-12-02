@@ -1,0 +1,35 @@
+# Internal to buildkit-cache-mounts; not meant to be used directly.
+#
+# Composite actions cannot declare a post step, so buildkit-cache-mounts
+# calls this tiny Node action to get one. Its post step runs at job end and
+# extracts the cache mounts to `path`. buildkit-cache-mounts calls
+# actions/cache before this action, and post steps run in reverse order, so
+# the extraction finishes before actions/cache's post step saves `path`.
+
+name: 'BuildKit Cache Mounts Post Hook'
+description: 'Internal: extract BuildKit cache mounts at job end, before actions/cache saves them'
+
+inputs:
+  mounts:
+    description: 'Newline-separated list of cache mount ids'
+    required: true
+  path:
+    description: 'Directory to extract into'
+    required: true
+  builder:
+    description: 'Buildx builder to extract from; empty uses BUILDX_BUILDER or the current builder'
+    required: false
+    default: ''
+  helper-image:
+    description: 'Image with a POSIX shell and tar'
+    required: true
+  skip:
+    description: 'Skip the extraction ("true"/"false"), e.g. when the restore was an exact hit and actions/cache will not save'
+    required: false
+    default: 'false'
+
+runs:
+  using: 'node24'
+  main: 'main.js'
+  post: 'post.js'
+  post-if: 'success()'
